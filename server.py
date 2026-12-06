@@ -33,9 +33,10 @@ JOIN_URL = f"http://{lan_ip()}:{PORT}/"
 # token -> {"name": str, "ws": live socket or None while the player is offline}
 players: dict[str, dict] = {}
 submissions: dict[str, dict[str, str]] = {}  # question -> {name: answer}
+marks: dict[str, dict[str, bool]] = {}  # question -> {name: marked correct?} (host only)
 hosts: set[WebSocket] = set()
-# Host-controlled. questions: n -> {"text": str, "kind": "text" | "choice", "options": [str]}
-config: dict = {"total": 10, "locked": set(), "questions": {}}
+# Host-controlled. questions: n -> {"text", "kind": "text" | "choice", "options", "points"}
+config: dict = {"total": 7, "locked": set(), "questions": {}, "published": False}
 
 
 def config_msg() -> dict:
@@ -57,7 +58,30 @@ def snapshot() -> dict:
             key=lambda p: p["name"].lower(),
         ),
         "submissions": submissions,
+        "marks": marks,
+        "published": config["published"],
     }
+
+
+def results_msg(name: str) -> dict:
+    """What one player may see: only their own result, only once published, only locked questions."""
+    out = {"type": "results", "published": config["published"], "results": {}, "score": 0, "max": 0}
+    if not config["published"]:
+        return out
+    for n in sorted(config["locked"]):
+        if not 1 <= n <= config["total"]:
+            continue
+        points = config["questions"].get(n, {}).get("points", 1)
+        correct = marks.get(str(n), {}).get(name) is True
+        out["results"][str(n)] = {
+            "correct": correct,
+            "answered": name in submissions.get(str(n), {}),
+            "points": points,
+        }
+        out["max"] += points
+        if correct:
+            out["score"] += points
+    return out
 
 
 async def push_to_hosts() -> None:
@@ -66,6 +90,15 @@ async def push_to_hosts() -> None:
             await h.send_json(snapshot())
         except Exception:
             hosts.discard(h)
+
+
+async def push_results(only: str | None = None) -> None:
+    for p in list(players.values()):
+        if p["ws"] is not None and (only is None or p["name"] == only):
+            try:
+                await p["ws"].send_json(results_msg(p["name"]))
+            except Exception:
+                pass
 
 
 async def push_config() -> None:
@@ -77,10 +110,11 @@ async def push_config() -> None:
                 await p["ws"].send_json(config_msg())
             except Exception:
                 pass
+    await push_results()  # locking/unlocking changes which results are revealed
 
 
 def clean_question(msg: dict) -> dict | None:
-    """Validate a host-edited question. Returns None to mean 'empty, remove it'."""
+    """Validate a host-edited question. Returns None to mean 'all defaults, remove it'."""
     text = str(msg.get("text", "")).strip()[:1000]
     raw = msg.get("options") if isinstance(msg.get("options"), list) else []
     options: list[str] = []
@@ -90,9 +124,18 @@ def clean_question(msg: dict) -> dict | None:
             options.append(o)
     options = options[:6]
     kind = "choice" if msg.get("kind") == "choice" and len(options) >= 2 else "text"
-    if kind == "text" and not text:
+    try:
+        points = max(1, min(100, int(msg.get("points", 1))))
+    except (TypeError, ValueError):
+        points = 1
+    if kind == "text" and not text and points == 1:
         return None
-    return {"text": text, "kind": kind, "options": options if kind == "choice" else []}
+    return {
+        "text": text,
+        "kind": kind,
+        "options": options if kind == "choice" else [],
+        "points": points,
+    }
 
 
 @asynccontextmanager
@@ -165,6 +208,7 @@ async def ws_endpoint(ws: WebSocket):
                 await ws.send_json(
                     {**config_msg(), "type": "joined", "name": name, "token": token, "answers": mine}
                 )
+                await ws.send_json(results_msg(name))
                 await push_to_hosts()
 
             elif kind == "submit" and token in players:
@@ -183,6 +227,7 @@ async def ws_endpoint(ws: WebSocket):
                     await ws.send_json({"type": "rejected", "message": "Pick one of the options."})
                 elif answer:
                     submissions.setdefault(str(q), {})[name] = answer
+                    marks.get(str(q), {}).pop(name, None)  # a changed answer needs re-marking
                     await ws.send_json({"type": "submitted", "puzzle": q, "answer": answer})
                     await push_to_hosts()
 
@@ -227,9 +272,33 @@ async def ws_endpoint(ws: WebSocket):
                     config["questions"].pop(n, None)
                 await push_config()
 
+            elif kind == "mark" and is_host:
+                try:
+                    n = int(msg.get("puzzle"))
+                except (TypeError, ValueError):
+                    continue
+                name = str(msg.get("name", ""))
+                if n not in config["locked"] or name not in submissions.get(str(n), {}):
+                    continue  # only locked questions with a real answer can be marked
+                value = msg.get("correct")
+                if value is True or value is False:
+                    marks.setdefault(str(n), {})[name] = value
+                else:
+                    marks.get(str(n), {}).pop(name, None)
+                await push_to_hosts()
+                await push_results(name)
+
+            elif kind == "publish" and is_host:
+                config["published"] = bool(msg.get("published"))
+                await push_to_hosts()
+                await push_results()
+
             elif kind == "clear" and is_host:
                 submissions.clear()
+                marks.clear()
+                config["published"] = False
                 await push_to_hosts()
+                await push_results()
     except WebSocketDisconnect:
         pass
     finally:

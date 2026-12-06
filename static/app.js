@@ -1,6 +1,6 @@
 (() => {
   // src/main.ts
-  var EMPTY = { text: "", kind: "text", options: [] };
+  var EMPTY = { text: "", kind: "text", options: [], points: 1 };
   var app = document.getElementById("app");
   var net = document.getElementById("net");
   var isHost = location.pathname.startsWith("/host");
@@ -29,6 +29,7 @@
   var questions = {};
   var selected = 1;
   var fieldKey = "";
+  var results = { published: false, results: {}, score: 0, max: 0 };
   var ws;
   var timer;
   var send = (obj) => ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify(obj));
@@ -62,6 +63,14 @@
         break;
       case "config":
         applyConfig(msg);
+        break;
+      case "results":
+        results = msg;
+        if (view === "player") {
+          renderChips();
+          renderScore();
+          updateForm();
+        }
         break;
       case "submitted":
         sent.set(String(msg.puzzle), msg.answer);
@@ -98,8 +107,10 @@
     app.innerHTML = `
     <h1>Hi, ${esc(me.name)}</h1>
     <p>Work it out on paper, then pick a question and send your answer.</p>
+    <div id="score" class="score" hidden></div>
     <div id="chips" class="qchips"></div>
     <div id="qtext" class="qtext" hidden></div>
+    <div id="result" class="result" hidden></div>
     <form id="answer">
       <div id="qlabel" class="qlabel"></div>
       <div id="field"></div>
@@ -134,6 +145,7 @@
     };
     selected = 1;
     select(1);
+    renderScore();
   }
   var currentQ = () => questions[String(selected)] ?? EMPTY;
   function select(n) {
@@ -157,9 +169,11 @@
     let html = "";
     for (let n = 1; n <= total; n++) {
       const isLocked = locked.has(n);
-      const cls = ["q", n === selected ? "sel" : "", sent.has(String(n)) ? "done" : "", isLocked ? "lock" : ""].join(" ");
-      const state = isLocked ? "locked" : sent.has(String(n)) ? "answered" : "open";
-      html += `<button type="button" class="${cls}" data-n="${n}" aria-pressed="${n === selected}" aria-label="Question ${n}, ${state}">${n}${isLocked ? " \u{1F512}" : sent.has(String(n)) ? " \u2713" : ""}</button>`;
+      const r = results.published ? results.results[String(n)] : void 0;
+      const cls = ["q", n === selected ? "sel" : "", sent.has(String(n)) ? "done" : "", isLocked ? "lock" : "", r ? r.correct ? "right" : "wrong" : ""].join(" ");
+      const state = r ? r.correct ? "correct" : "incorrect" : isLocked ? "locked" : sent.has(String(n)) ? "answered" : "open";
+      const mark = r ? r.correct ? " \u2714" : " \u2718" : isLocked ? " \u{1F512}" : sent.has(String(n)) ? " \u2713" : "";
+      html += `<button type="button" class="${cls}" data-n="${n}" aria-pressed="${n === selected}" aria-label="Question ${n}, ${state}">${n}${mark}</button>`;
     }
     $("chips").innerHTML = html;
   }
@@ -167,10 +181,17 @@
   function updateForm() {
     const q = currentQ();
     const isLocked = locked.has(selected);
-    $("qlabel").textContent = `Question ${selected}`;
+    $("qlabel").textContent = `Question ${selected} \xB7 ${q.points} point${q.points === 1 ? "" : "s"}`;
     const qt = $("qtext");
     qt.textContent = q.text;
     qt.hidden = !q.text;
+    const r = results.published ? results.results[String(selected)] : void 0;
+    const res = $("result");
+    res.hidden = !r;
+    if (r) {
+      res.className = `result ${r.correct ? "right" : "wrong"}`;
+      res.textContent = r.correct ? `Correct! +${r.points} point${r.points === 1 ? "" : "s"}` : r.answered ? "Incorrect." : "No answer was submitted.";
+    }
     const key = `${selected}|${q.kind}|${q.options.join("")}`;
     if (key !== fieldKey) {
       fieldKey = key;
@@ -186,6 +207,11 @@
     const el = $("status");
     el.textContent = text;
     el.className = isError ? "err" : "ok";
+  }
+  function renderScore() {
+    const el = $("score");
+    el.hidden = !results.published;
+    el.textContent = `Your score: ${results.score} / ${results.max}`;
   }
   var hostBuilt = false;
   var hostTab = "answers";
@@ -230,27 +256,59 @@
   }
   function renderAnswers(s) {
     const lockedSet = new Set(s.locked);
-    let html = `<div class="stepper">
-    <button class="quiet" id="lockall">Lock all</button>
-    <button class="quiet" id="unlockall">Unlock all</button></div>`;
+    const openLocked = s.locked.filter((n) => n <= s.total);
+    const mark = (n, name) => s.marks[String(n)]?.[name];
+    const pts = (n) => (s.questions[String(n)] ?? EMPTY).points;
+    let unmarked = 0;
+    for (const n of openLocked)
+      for (const name of Object.keys(s.submissions[String(n)] ?? {})) if (mark(n, name) === void 0) unmarked++;
+    const maxPts = openLocked.reduce((t, n) => t + pts(n), 0);
+    const scores = s.players.map((p) => ({ name: p.name, score: openLocked.filter((n) => mark(n, p.name) === true).reduce((t, n) => t + pts(n), 0) })).sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+    let html = `<div class="publish ${s.published ? "on" : ""}">
+      <span>${s.published ? "Results are visible to players (locked questions only)." : `Results are hidden. ${unmarked} answer${unmarked === 1 ? "" : "s"} unmarked.`}</span>
+      <button id="publish">${s.published ? "Unpublish results" : "Publish results"}</button></div>
+    <div class="stepper">
+      <button class="quiet" id="lockall">Lock all</button>
+      <button class="quiet" id="unlockall">Unlock all</button></div>`;
+    if (openLocked.length)
+      html += `<h2>Standings (out of ${maxPts})</h2>
+      <ul class="chips">${scores.map((p) => `<li>${esc(p.name)} ${p.score}</li>`).join("")}</ul>`;
     for (let n = 1; n <= s.total; n++) {
       const q = s.questions[String(n)] ?? EMPTY;
+      const isLocked = lockedSet.has(n);
       const answers = Object.entries(s.submissions[String(n)] ?? {});
       const tally = q.kind === "choice" ? `<ul class="chips">${q.options.map((o) => `<li>${esc(o)} (${answers.filter(([, a]) => a === o).length})</li>`).join("")}</ul>` : "";
+      const rows = answers.map(([name, a]) => {
+        const m = mark(n, name);
+        const btn = (kind, on, label, sym) => `<button class="mk ${kind} ${on ? "on" : ""}" data-mark="${n}" data-name="${esc(name)}" data-to="${on ? "clear" : kind === "right" ? "true" : "false"}" aria-pressed="${on}" aria-label="Mark ${esc(name)}'s answer ${label}">${sym}</button>`;
+        return `<li class="arow"><span>${esc(name)}: ${esc(a)}</span>${isLocked ? `<span class="marks">${btn("right", m === true, "correct", "\u2713")}${btn("wrong", m === false, "incorrect", "\u2717")}</span>` : ""}</li>`;
+      }).join("");
       html += `<div class="puzzle">
-      <div class="qhead"><strong>Question ${n}${lockedSet.has(n) ? " \u{1F512}" : ""} <span class="muted">(${answers.length} answer${answers.length === 1 ? "" : "s"})</span></strong>
-        <button class="quiet" data-lock="${n}" data-to="${!lockedSet.has(n)}">${lockedSet.has(n) ? "Unlock" : "Lock"}</button></div>
+      <div class="qhead"><strong>Question ${n}${isLocked ? " \u{1F512}" : ""} <span class="muted">(${q.points} pt${q.points === 1 ? "" : "s"} \xB7 ${answers.length} answer${answers.length === 1 ? "" : "s"})</span></strong>
+        <button class="quiet" data-lock="${n}" data-to="${!isLocked}">${isLocked ? "Unlock" : "Lock"}</button></div>
       ${q.text ? `<p class="qsmall">${esc(q.text)}</p>` : ""}${tally}
-      <ul>${answers.map(([name, a]) => `<li>${esc(name)}: ${esc(a)}</li>`).join("")}</ul></div>`;
+      ${!isLocked && answers.length ? `<p class="muted">Lock this question to mark answers.</p>` : ""}
+      <ul class="alist">${rows}</ul></div>`;
     }
     html += `<p><button id="clear" class="quiet">Clear all answers</button></p>`;
-    $("panel").innerHTML = html;
+    const panel = $("panel");
+    panel.innerHTML = html;
+    $("publish").onclick = () => {
+      if (!s.published && unmarked && !confirm(`${unmarked} answer${unmarked === 1 ? " is" : "s are"} still unmarked and will count as incorrect. Publish anyway?`)) return;
+      send({ type: "publish", published: !s.published });
+    };
     $("lockall").onclick = () => send({ type: "lock_all", locked: true });
     $("unlockall").onclick = () => send({ type: "lock_all", locked: false });
-    $("panel").querySelectorAll("button[data-lock]").forEach((b) => {
+    panel.querySelectorAll("button[data-lock]").forEach((b) => {
       b.onclick = () => send({ type: "set_lock", puzzle: Number(b.dataset.lock), locked: b.dataset.to === "true" });
     });
-    $("clear").onclick = () => confirm("Clear all answers?") && send({ type: "clear" });
+    panel.querySelectorAll("button[data-mark]").forEach((b) => {
+      b.onclick = () => {
+        const to = b.dataset.to;
+        send({ type: "mark", puzzle: Number(b.dataset.mark), name: b.dataset.name, correct: to === "true" ? true : to === "false" ? false : null });
+      };
+    });
+    $("clear").onclick = () => confirm("Clear all answers and marks?") && send({ type: "clear" });
   }
   var optRow = (v) => `<div class="optrow"><input data-f="opt" maxlength="100" aria-label="Option" placeholder="Option" value="${esc(v)}"><button type="button" class="quiet" data-act="rm" aria-label="Remove option">\xD7</button></div>`;
   function cardHtml(n, q) {
@@ -264,6 +322,7 @@
         <option value="text" ${q.kind === "text" ? "selected" : ""}>Short answer</option>
         <option value="choice" ${q.kind === "choice" ? "selected" : ""}>Multiple choice</option>
       </select></label>
+    <label>Points <input type="number" data-f="points" min="1" max="100" value="${q.points}"></label>
     <div class="opts" ${q.kind === "choice" ? "" : "hidden"}>
       <div data-opts>${rows.map(optRow).join("")}</div>
       <button type="button" class="quiet" data-act="add">Add option</button>
@@ -296,6 +355,7 @@
     const status = card.querySelector("[data-status]");
     const text = card.querySelector('[data-f="text"]').value;
     const kind = card.querySelector('[data-f="kind"]').value;
+    const points = Math.min(100, Math.max(1, parseInt(card.querySelector('[data-f="points"]').value, 10) || 1));
     const options = Array.from(card.querySelectorAll('[data-f="opt"]')).map((i) => i.value.trim()).filter(Boolean);
     if (kind === "choice" && new Set(options).size < 2) {
       status.className = "err";
@@ -305,7 +365,7 @@
     justSaved.add(n);
     status.className = "ok";
     status.textContent = "Saved \u2713";
-    send({ type: "set_question", puzzle: n, text, kind, options });
+    send({ type: "set_question", puzzle: n, text, kind, options, points });
   }
   function renderEdit(s) {
     $("stepper").innerHTML = `
